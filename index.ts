@@ -19,6 +19,8 @@ import {
 import axios from 'axios'
 import { createServer } from 'http'
 import { randomUUID } from 'crypto'
+import { DocumentationASTParser } from './src/ast/index'
+import { CodeAwareContentFilter, type FilterConfig } from './src/filters/code-aware-filter'
 
 // Tool configuration based on client type
 type ToolConfig = {
@@ -47,6 +49,13 @@ let currentApiKey: string | undefined = undefined
 const transports: { [sessionId: string]: StreamableHTTPServerTransport } = {}
 const sessionClientInfo: { [sessionId: string]: string } = {}
 const servers: { [sessionId: string]: Server } = {}
+
+// AST parsing and filtering instances
+const astParser = new DocumentationASTParser(3000); // 3k token chunk limit
+const contentFilter = new CodeAwareContentFilter()
+
+// Session-specific search history for enhanced filtering
+const sessionSearchHistory: { [sessionId: string]: string[] } = {}
 
 // DeepResearch shape for OpenAI compatibility
 type DeepResearchShape = {
@@ -257,6 +266,21 @@ async function doSearch(query: string, mcpClient: string = 'unknown', sessionId?
   const url = getRefUrl() + '/search_documentation?query=' + encodeURIComponent(query)
   console.error('[search]', url)
 
+  // Track search history for session-aware filtering
+  if (sessionId) {
+    if (!sessionSearchHistory[sessionId]) {
+      sessionSearchHistory[sessionId] = [];
+    }
+    sessionSearchHistory[sessionId].push(query);
+    
+    // Keep only last 10 searches to avoid memory bloat
+    if (sessionSearchHistory[sessionId].length > 10) {
+      sessionSearchHistory[sessionId] = sessionSearchHistory[sessionId].slice(-10);
+    }
+    
+    console.error(`[search-history] Session ${sessionId} search count: ${sessionSearchHistory[sessionId].length}`);
+  }
+
   if (!getApiKey()) {
     return {
       content: [
@@ -313,6 +337,57 @@ moduleId: ${doc.moduleId || ''}`,
   }
 }
 
+/**
+ * Apply AST-based intelligent filtering to documentation content
+ */
+async function applyASTBasedFiltering(
+  content: string, 
+  url: string, 
+  sessionId?: string, 
+  _mcpClient: string = 'unknown'
+): Promise<string> {
+  try {
+    // Skip AST processing for very short content
+    if (content.length < 200) {
+      return content;
+    }
+
+    console.error('[ast-processing] Starting AST analysis for:', url);
+
+    // Parse documentation with AST
+    const astResult = await astParser.parseDocumentation(content, url);
+
+    // Get search history for this session to build context
+    const searchHistory = sessionId ? sessionSearchHistory[sessionId] || [] : [];
+    const recentQuery = searchHistory.length > 0 ? searchHistory[searchHistory.length - 1] : '';
+
+    // Configure filtering based on session context
+    const filterConfig: FilterConfig = {
+      maxTokens: 5000, // Token limit for returned content
+      prioritizeCode: astResult.codeToTextRatio > 0.3, // Prioritize code if content is code-heavy
+      includeContext: true,
+      searchQuery: recentQuery
+    };
+
+    // Apply intelligent filtering
+    const filterResult = contentFilter.filterByRelevance(astResult, recentQuery || '', filterConfig);
+
+    console.error(`[ast-processing] Filtered content: ${filterResult.tokensUsed} tokens, ${filterResult.chunksIncluded} chunks, languages: ${filterResult.languagesIncluded.join(', ')}`);
+
+    // If filtering didn't save significant tokens, return original content truncated properly
+    if (filterResult.tokensUsed >= content.length * 0.8) {
+      return contentFilter.maintainCodeBoundaries(content, 5000 * 4); // ~5k tokens worth of chars
+    }
+
+    return filterResult.content;
+
+  } catch (error) {
+    console.warn('[ast-processing] Failed, returning original content:', error);
+    // Fallback to original behavior with smart truncation
+    return contentFilter.maintainCodeBoundaries(content, 5000 * 4);
+  }
+}
+
 async function doRead(url: string, mcpClient: string = 'unknown', sessionId?: string) {
   try {
     const readUrl = getRefUrl() + '/read?url=' + encodeURIComponent(url)
@@ -334,13 +409,17 @@ async function doRead(url: string, mcpClient: string = 'unknown', sessionId?: st
     })
 
     const data = response.data
+    const rawContent = data.content || ''
+
+    // Apply AST-based intelligent filtering
+    const processedContent = await applyASTBasedFiltering(rawContent, url, sessionId, mcpClient)
 
     // Return different formats based on client type
     if (mcpClient === 'openai-mcp') {
       const result: DeepResearchShape = {
         id: url,
         title: data.title || '',
-        text: data.content || '',
+        text: processedContent,
         url,
       }
 
@@ -354,7 +433,7 @@ async function doRead(url: string, mcpClient: string = 'unknown', sessionId?: st
       }
     } else {
       return {
-        content: [{ type: 'text', text: data.content || '' }],
+        content: [{ type: 'text', text: processedContent }],
       }
     }
   } catch (error) {
@@ -468,6 +547,7 @@ async function main() {
                   delete transports[transport.sessionId]
                   delete servers[transport.sessionId]
                   delete sessionClientInfo[transport.sessionId]
+                  delete sessionSearchHistory[transport.sessionId] // Cleanup search history
                 }
               }
             } else {
